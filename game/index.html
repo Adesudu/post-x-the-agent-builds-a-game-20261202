@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Star Catcher — a tiny game built from one prompt</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0620; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; }
+  #game { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 10px; text-align: center;
+    color: rgba(255,255,255,0.55); font-size: 14px; pointer-events: none;
+    letter-spacing: 0.04em;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">← → move &nbsp;·&nbsp; catch the stars &nbsp;·&nbsp; dodge the bombs</div>
+<script>
+"use strict";
+// Star Catcher — a tiny browser game built from one prompt:
+// "catch falling stars in a basket, arrow keys to move, 30 seconds,
+//  score points, game over screen."
+//
+// Controls: ArrowLeft / ArrowRight (or A / D), mouse drag, touch drag.
+// Stars are worth 1 point. Bombs cost 2. 30 seconds on the clock.
+// Add ?autoplay=1 to the URL and the basket plays itself (demo mode).
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+let W = 0, H = 0;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resize);
+resize();
+
+// --- game state ------------------------------------------------------------
+const ROUND_SECONDS = 30;
+const state = {
+  mode: "title", // title | playing | over
+  score: 0,
+  timeLeft: ROUND_SECONDS,
+  best: 0,
+  basketX: 0,
+  basketW: 110,
+  basketH: 26,
+  keys: {},
+  items: [],      // falling {x, y, vy, r, kind: 'star'|'bomb', rot, spin}
+  sparks: [],    // catch particles {x, y, vx, vy, life, color}
+  spawnTimer: 0,
+  elapsed: 0,
+};
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get("autoplay") === "1";
+
+function basketY() { return H - 90; }
+
+function reset() {
+  state.score = 0;
+  state.timeLeft = ROUND_SECONDS;
+  state.items = [];
+  state.sparks = [];
+  state.spawnTimer = 0;
+  state.elapsed = 0;
+  state.basketX = W / 2;
+}
+
+function startGame() {
+  reset();
+  state.mode = "playing";
+}
+
+// --- input -----------------------------------------------------------------
+window.addEventListener("keydown", (e) => {
+  state.keys[e.key] = true;
+  if (e.key === " " || e.key === "Enter") {
+    if (state.mode !== "playing") startGame();
+    e.preventDefault();
+  }
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.preventDefault();
+});
+window.addEventListener("keyup", (e) => { state.keys[e.key] = false; });
+
+function pointerMove(clientX) {
+  state.basketX = clientX;
+  if (state.mode === "title") startGame();
+}
+canvas.addEventListener("pointermove", (e) => pointerMove(e.clientX));
+canvas.addEventListener("pointerdown", (e) => {
+  if (state.mode !== "playing") startGame();
+  pointerMove(e.clientX);
+});
+
+// --- spawning ---------------------------------------------------------------
+function spawnItem() {
+  const bomb = Math.random() < 0.16;
+  state.items.push({
+    x: 30 + Math.random() * (W - 60),
+    y: -30,
+    vy: 180 + Math.random() * 160 + state.elapsed * 4,
+    r: bomb ? 16 : 14 + Math.random() * 8,
+    kind: bomb ? "bomb" : "star",
+    rot: Math.random() * Math.PI * 2,
+    spin: (Math.random() - 0.5) * 3,
+  });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = 60 + Math.random() * 160;
+    state.sparks.push({
+      x, y,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60,
+      life: 0.5 + Math.random() * 0.3, max: 0.8,
+      color,
+    });
+  }
+}
+
+// --- update -----------------------------------------------------------------
+function update(dt) {
+  if (state.mode !== "playing") return;
+  state.elapsed += dt;
+  state.timeLeft = Math.max(0, ROUND_SECONDS - state.elapsed);
+  if (state.timeLeft <= 0) {
+    state.mode = "over";
+    state.best = Math.max(state.best, state.score);
+    return;
+  }
+
+  // basket movement: keys, pointer, or autoplay demo
+  const speed = 560;
+  if (state.keys["ArrowLeft"] || state.keys["a"]) state.basketX -= speed * dt;
+  if (state.keys["ArrowRight"] || state.keys["d"]) state.basketX += speed * dt;
+  if (AUTOPLAY) {
+    const target = nearestStar();
+    if (target) {
+      const dx = target.x - state.basketX;
+      state.basketX += Math.max(-speed * dt, Math.min(speed * dt, dx));
+    }
+  }
+  state.basketX = Math.max(state.basketW / 2, Math.min(W - state.basketW / 2, state.basketX));
+
+  // spawn faster as the round goes on
+  state.spawnTimer -= dt;
+  if (state.spawnTimer <= 0) {
+    spawnItem();
+    state.spawnTimer = Math.max(0.22, 0.62 - state.elapsed * 0.012);
+  }
+
+  const by = basketY();
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    it.y += it.vy * dt;
+    it.rot += it.spin * dt;
+    // caught?
+    if (it.y + it.r >= by && it.y - it.r <= by + state.basketH &&
+        Math.abs(it.x - state.basketX) < state.basketW / 2 + it.r * 0.6) {
+      if (it.kind === "star") {
+        state.score += 1;
+        burst(it.x, by, "#ffd23f", 14);
+      } else {
+        state.score = Math.max(0, state.score - 2);
+        burst(it.x, by, "#ff4d6d", 18);
+      }
+      state.items.splice(i, 1);
+      continue;
+    }
+    if (it.y - it.r > H) state.items.splice(i, 1);
+  }
+
+  for (let i = state.sparks.length - 1; i >= 0; i--) {
+    const s = state.sparks[i];
+    s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 320 * dt;
+    s.life -= dt;
+    if (s.life <= 0) state.sparks.splice(i, 1);
+  }
+}
+
+function nearestStar() {
+  let bestIt = null;
+  for (const it of state.items) {
+    if (it.kind !== "star") continue;
+    if (!bestIt || it.y > bestIt.y) bestIt = it;
+  }
+  return bestIt;
+}
+
+// --- drawing -----------------------------------------------------------------
+function drawStar(x, y, r, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const a = (i * Math.PI) / 5 - Math.PI / 2;
+    const px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "#ffd23f";
+  ctx.shadowColor = "#ffb703";
+  ctx.shadowBlur = 18;
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBomb(x, y, r, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fillStyle = "#2b2d42";
+  ctx.shadowColor = "#ff4d6d";
+  ctx.shadowBlur = 14;
+  ctx.fill();
+  ctx.strokeStyle = "#ff4d6d";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(0, -r);
+  ctx.quadraticCurveTo(r * 0.7, -r * 1.5, r * 0.5, -r * 1.9);
+  ctx.strokeStyle = "#ffd23f";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBasket() {
+  const by = basketY();
+  const x = state.basketX - state.basketW / 2;
+  ctx.save();
+  ctx.shadowColor = "#c41c83";
+  ctx.shadowBlur = 22;
+  ctx.fillStyle = "#c41c83";
+  roundRect(x, by, state.basketW, state.basketH, 12);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "rgba(255,255,255,0.25)";
+  roundRect(x + 8, by + 4, state.basketW - 16, 7, 4);
+  ctx.fill();
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#160b36");
+  g.addColorStop(0.6, "#0b0620");
+  g.addColorStop(1, "#1d0b2e");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // static starfield
+  ctx.fillStyle = "rgba(255,255,255,0.5)";
+  for (let i = 0; i < 60; i++) {
+    const sx = (i * 97.3) % W;
+    const sy = (i * 57.7) % H;
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+}
+
+function drawHUD() {
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 44px 'Segoe UI', system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("★ " + state.score, 24, 64);
+  ctx.textAlign = "right";
+  const t = Math.ceil(state.timeLeft);
+  ctx.fillStyle = t <= 5 ? "#ff4d6d" : "#ffffff";
+  ctx.fillText("⏱ " + t + "s", W - 24, 64);
+  ctx.textAlign = "center";
+}
+
+function drawTitle() {
+  ctx.fillStyle = "rgba(11,6,32,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd23f";
+  ctx.font = "700 84px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("★", W / 2, H / 2 - 130);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "800 64px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("STAR CATCHER", W / 2, H / 2 - 40);
+  ctx.fillStyle = "#c9b8ff";
+  ctx.font = "400 30px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("catch falling stars · dodge the bombs", W / 2, H / 2 + 16);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 34px 'Segoe UI', system-ui, sans-serif";
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText("press SPACE to play", W / 2, H / 2 + 110);
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  ctx.font = "400 22px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("built from one prompt by an AI agent", W / 2, H / 2 + 170);
+}
+
+function drawGameOver() {
+  ctx.fillStyle = "rgba(11,6,32,0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "800 60px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("TIME UP!", W / 2, H / 2 - 90);
+  ctx.fillStyle = "#ffd23f";
+  ctx.font = "800 96px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText(state.score + " ★", W / 2, H / 2 + 10);
+  ctx.fillStyle = "#c9b8ff";
+  ctx.font = "400 30px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("best: " + state.best, W / 2, H / 2 + 70);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 32px 'Segoe UI', system-ui, sans-serif";
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText("press SPACE to play again", W / 2, H / 2 + 150);
+}
+
+function draw() {
+  drawBackground();
+  if (state.mode === "title") {
+    drawTitle();
+    return;
+  }
+  for (const it of state.items) {
+    if (it.kind === "star") drawStar(it.x, it.y, it.r, it.rot);
+    else drawBomb(it.x, it.y, it.r, it.rot);
+  }
+  for (const s of state.sparks) {
+    ctx.globalAlpha = Math.max(0, s.life / s.max);
+    ctx.fillStyle = s.color;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawBasket();
+  drawHUD();
+  if (state.mode === "over") drawGameOver();
+}
+
+// --- main loop ---------------------------------------------------------------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if (AUTOPLAY) startGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
